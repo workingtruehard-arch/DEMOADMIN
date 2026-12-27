@@ -20,7 +20,7 @@ async function blobSha(bytes) { const head = enc.encode(`blob ${bytes.length}\0`
 /* ---------- GitHub ---------- */
 function gh(env, path, init = {}) {
   const base = env.GITHUB_API || 'https://api.github.com';
-  return fetch(`${base}/repos/${env.GITHUB_REPO}${path}`, { ...init, headers: { authorization: `Bearer ${env.GITHUB_TOKEN}`, accept: 'application/vnd.github+json', 'user-agent': 'recipeverse-admin', 'x-github-api-version': '2022-11-28', ...init.headers } });
+  return fetch(`${base}/repos/${env.GITHUB_REPO}${path}`, { cache: 'no-store', ...init, headers: { authorization: `Bearer ${env.GITHUB_TOKEN}`, accept: 'application/vnd.github+json', 'user-agent': 'recipeverse-admin', 'x-github-api-version': '2022-11-28', ...init.headers } });
 }
 const ref = env => env.GITHUB_BRANCH ? `?ref=${encodeURIComponent(env.GITHUB_BRANCH)}` : '';
 function ghFail(r) {
@@ -119,6 +119,21 @@ async function bodyJson(req, max) {
   if (text.length > max) throw new HttpError(413, 'Data is too big.');
   try { return JSON.parse(text); } catch { throw new HttpError(400, 'Bad request.'); }
 }
+// pictures that were in the old content and are not used any more are deleted from the repo
+async function removeUnused(env, before, after) {
+  for (const name of new Set(before.match(/[a-f0-9]{64}\.(jpg|png|webp|gif)/g))) {
+    if (after.includes(name)) continue;
+    const path = 'images/' + name;
+    try {
+      const f = await readFile(env, path);
+      if (!f) continue;
+      const body = { message: 'admin: image removed', sha: f.sha };
+      if (env.GITHUB_BRANCH) body.branch = env.GITHUB_BRANCH;
+      const r = await gh(env, `/contents/${path}`, { method: 'DELETE', body: JSON.stringify(body) });
+      if (r.ok) cache.delete(path);
+    } catch (e) { console.warn('Image not removed: ' + path, e); }   // the content is already saved
+  }
+}
 function checkContent(c) {
   const arr = k => Array.isArray(c?.[k]);
   if (!['recipes', 'cats', 'cuisines', 'lessons'].every(arr)) throw new HttpError(400, 'Content is incomplete.');
@@ -204,7 +219,10 @@ async function api(req, env, ctx, url) {
     const current = await readFile(env, FILES.content);
     if ((current?.sha || null) !== (version || null)) throw new HttpError(409, 'Data was changed somewhere else.');
     const msg = String(content.log?.[0]?.m || 'Content updated').slice(0, 100);
-    return json({ version: await writeJson(env, FILES.content, content, version, 'admin: ' + msg) });
+    const before = current ? dec.decode(current.bytes) : '';
+    const saved = await writeJson(env, FILES.content, content, version, 'admin: ' + msg);
+    await removeUnused(env, before, JSON.stringify(content));
+    return json({ version: saved });
   }
   if (route == 'POST /api/admin/image') {
     const { dataUrl = '' } = await bodyJson(req, MAX_IMAGE * 1.4);
